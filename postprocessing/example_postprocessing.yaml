@@ -1,0 +1,38 @@
+# Optional post-alignment rotations for orient_scan.py / batch_orient_scans.py.
+#
+# Pass with --postprocessing postprocessing/example_postprocessing.yaml. These
+# rotations are applied as the LAST step, after the normalizer has oriented the
+# scan, and act in the aligned reference frame (+X, +Y, +Z of the oriented
+# scan). They are folded straight into the transformation matrix, so a saved
+# --save-matrix-npy / --save-matrix-json already includes them.
+#
+# Only "type: rotate" is supported. "axis" is any vector (normalised
+# automatically); "angle_deg" is degrees. Transforms are applied top-to-bottom.
+#
+# Section lookup per scan:
+#   - a scan whose filename marks it lower/mandibular  -> the "lower" section
+#   - a scan whose filename marks it upper/maxillary   -> the "upper" section
+#   - anything else, or a missing section              -> the top-level "transforms"
+# With --preserve-occlusion the model runs on the lower scan only, so the
+# "lower" section is applied to both scans to keep the bite intact.
+
+# Applied when no jaw-specific section matches.
+transforms:
+  - type: rotate
+    axis: [0, 0, 1]
+    angle_deg: 0
+
+lower:
+  transforms:
+    - type: rotate
+      axis: [0, 1, 0]
+      angle_deg: 180
+
+upper:
+  transforms:
+    - type: rotate
+      axis: [0, 1, 0]
+      angle_deg: 180
+    - type: rotate
+      axis: [1, 0, 0]
+      angle_deg: 180

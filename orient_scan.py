@@ -1,4 +1,5 @@
 import argparse
+import json
 import sys
 from pathlib import Path
 import debugpy
@@ -10,6 +11,7 @@ import numpy as np
 import torch
 
 from scannormalizer.scan_inference import load_normalizer, normalize_scan, transform_scan
+from scannormalizer.postprocessing import ScanPostprocessing
 
 
 def parse_args():
@@ -41,9 +43,41 @@ def parse_args():
         help="Export a PCA-aligned version of the scan alongside the oriented scan.",
     )
     parser.add_argument(
-        "--save-matrix",
-        action="store_true",
-        help="Save the transformation matrix as a .npy file alongside each transformed scan.",
+        "--save-matrix-npy",
+        nargs="?",
+        const=True,
+        default=None,
+        metavar="PATH",
+        help=(
+            "Save the transformation matrix as a .npy file. Optionally pass an output path: "
+            "a file path, or a directory to write <scan>_oriented.npy into. "
+            "When no path is given, it is saved alongside each transformed scan."
+        ),
+    )
+    parser.add_argument(
+        "--save-matrix-json",
+        nargs="?",
+        const=True,
+        default=None,
+        metavar="PATH",
+        help=(
+            "Save the transformation matrix as a JSON file. Optionally pass an output path: "
+            "a file path, or a directory to write <scan>_oriented.json into. "
+            "When no path is given, it is saved alongside each transformed scan."
+        ),
+    )
+    parser.add_argument(
+        "--postprocessing",
+        type=Path,
+        default=None,
+        metavar="YAML",
+        help=(
+            "Optional YAML file with extra rotations to apply after alignment, in the "
+            "aligned reference frame. Supports a top-level 'transforms' list and/or "
+            "'lower'/'upper' sections; each transform is 'type: rotate' with 'axis' and "
+            "'angle_deg'. With --preserve-occlusion the 'lower' rotations are used for "
+            "both scans."
+        ),
     )
     args = parser.parse_args()
     if args.orient_only and args.center_and_orient:
@@ -66,6 +100,10 @@ def main():
 
     normalizer = load_normalizer(args.checkpoint, args.device, points=args.points)
 
+    postprocessing = (
+        ScanPostprocessing.load(args.postprocessing) if args.postprocessing else None
+    )
+
     if args.preserve_occlusion:
         patient_dir = args.scan if args.scan.is_dir() else args.scan.parent
         lower_path = find_patient_scan(patient_dir, "lower")
@@ -83,6 +121,9 @@ def main():
             pca_output_path=pca_output_path,
             orient_only=args.orient_only,
             center_and_orient=args.center_and_orient,
+            postprocess_matrix=(
+                postprocessing.matrix_for("lower") if postprocessing else None
+            ),
         )
         transform_scan(
             upper_path,
@@ -93,7 +134,7 @@ def main():
             orient_only=args.orient_only,
             center_and_orient=args.center_and_orient,
         )
-        if args.save_matrix:
+        if args.save_matrix_npy is not None or args.save_matrix_json is not None:
             save_affine(
                 result.matrix,
                 result.center,
@@ -101,6 +142,8 @@ def main():
                 lower_output_path,
                 orient_only=args.orient_only,
                 center_and_orient=args.center_and_orient,
+                save_npy=args.save_matrix_npy,
+                save_json=args.save_matrix_json,
             )
             save_affine(
                 result.matrix,
@@ -109,6 +152,8 @@ def main():
                 upper_output_path,
                 orient_only=args.orient_only,
                 center_and_orient=args.center_and_orient,
+                save_npy=args.save_matrix_npy,
+                save_json=args.save_matrix_json,
             )
 
         print(f"rotation logits: {result.logits}")
@@ -120,6 +165,15 @@ def main():
 
     pca_output_path = output_dir / f"{args.scan.stem}_pca{args.scan.suffix}"
     output_path = output_dir / f"{args.scan.stem}_oriented{args.scan.suffix}"
+    postprocess_matrix = None
+    if postprocessing is not None:
+        jaw = classify_scan(args.scan)
+        postprocess_matrix = postprocessing.matrix_for(jaw)
+        if not postprocessing.has_rotation_for(jaw):
+            print(
+                f"warning: --postprocessing has no rotations for {args.scan.name!r} "
+                f"(jaw={jaw!r}); output is unchanged"
+            )
     result = normalize_scan(
         args.scan,
         output_path,
@@ -127,8 +181,9 @@ def main():
         pca_output_path=pca_output_path,
         orient_only=args.orient_only,
         center_and_orient=args.center_and_orient,
+        postprocess_matrix=postprocess_matrix,
     )
-    if args.save_matrix:
+    if args.save_matrix_npy is not None or args.save_matrix_json is not None:
         save_affine(
             result.matrix,
             result.center,
@@ -136,6 +191,8 @@ def main():
             output_path,
             orient_only=args.orient_only,
             center_and_orient=args.center_and_orient,
+            save_npy=args.save_matrix_npy,
+            save_json=args.save_matrix_json,
         )
 
     print(f"rotation logits: {result.logits}")
@@ -144,7 +201,25 @@ def main():
     print(f"saved: {result.output_path}")
 
 
-def save_affine(matrix, center, scale, output_scan_path, orient_only=False, center_and_orient=False):
+def _resolve_matrix_path(dest, output_scan_path, suffix):
+    if dest is True:
+        return output_scan_path.with_suffix(suffix)
+    dest = Path(dest)
+    if dest.suffix:
+        return dest
+    return dest / (output_scan_path.stem + suffix)
+
+
+def save_affine(
+    matrix,
+    center,
+    scale,
+    output_scan_path,
+    orient_only=False,
+    center_and_orient=False,
+    save_npy=None,
+    save_json=None,
+):
     matrix = np.asarray(matrix, dtype=np.float32)
     center = None if center is None else np.asarray(center, dtype=np.float32)
 
@@ -159,7 +234,16 @@ def save_affine(matrix, center, scale, output_scan_path, orient_only=False, cent
         affine[:3, :3] = matrix.T / scale
         affine[:3, 3] = -(matrix.T @ (center / scale))
 
-    np.save(output_scan_path.with_suffix(".npy"), affine)
+    if save_npy is not None:
+        npy_path = _resolve_matrix_path(save_npy, output_scan_path, ".npy")
+        npy_path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(npy_path, affine)
+
+    if save_json is not None:
+        json_path = _resolve_matrix_path(save_json, output_scan_path, ".json")
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(json_path, "w") as handle:
+            json.dump(affine.tolist(), handle, indent=2)
 
 
 def find_patient_scan(patient_dir, scan_type):

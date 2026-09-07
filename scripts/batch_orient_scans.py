@@ -1,4 +1,5 @@
 import argparse
+import json
 import math
 import os
 import sys
@@ -15,6 +16,7 @@ import torch
 import trimesh
 
 from scannormalizer.scan_inference import load_normalizer, normalize_scan, transform_scan
+from scannormalizer.postprocessing import ScanPostprocessing
 
 MAX_WORKERS = 12
 
@@ -29,17 +31,23 @@ def _init_worker(checkpoint, device, points, sampling):
     )
 
 
-def _process_scan_task(task, orient_only, center_and_orient, save_matrix):
+def _process_scan_task(
+    task, orient_only, center_and_orient, save_matrix_npy, save_matrix_json, postprocessing
+):
     scan_path, output_path = task
     start = time.perf_counter()
+    postprocess_matrix = (
+        postprocessing.matrix_for(classify_scan(scan_path)) if postprocessing else None
+    )
     result = normalize_scan(
         scan_path,
         output_path,
         _worker_normalizer,
         orient_only=orient_only,
         center_and_orient=center_and_orient,
+        postprocess_matrix=postprocess_matrix,
     )
-    if save_matrix:
+    if save_matrix_npy is not None or save_matrix_json is not None:
         save_affine(
             result.matrix,
             result.center,
@@ -47,12 +55,16 @@ def _process_scan_task(task, orient_only, center_and_orient, save_matrix):
             output_path,
             orient_only=orient_only,
             center_and_orient=center_and_orient,
+            save_npy=save_matrix_npy,
+            save_json=save_matrix_json,
         )
     elapsed = time.perf_counter() - start
     return output_path, result.rotation_index, elapsed
 
 
-def _process_pair_task(task, orient_only, center_and_orient, save_matrix):
+def _process_pair_task(
+    task, orient_only, center_and_orient, save_matrix_npy, save_matrix_json, postprocessing
+):
     patient_dir, lower_path, upper_path, lower_output_path, upper_output_path = task
     start = time.perf_counter()
     result = normalize_scan(
@@ -61,6 +73,9 @@ def _process_pair_task(task, orient_only, center_and_orient, save_matrix):
         _worker_normalizer,
         orient_only=orient_only,
         center_and_orient=center_and_orient,
+        postprocess_matrix=(
+            postprocessing.matrix_for("lower") if postprocessing else None
+        ),
     )
     transform_scan(
         upper_path,
@@ -71,7 +86,7 @@ def _process_pair_task(task, orient_only, center_and_orient, save_matrix):
         orient_only=orient_only,
         center_and_orient=center_and_orient,
     )
-    if save_matrix:
+    if save_matrix_npy is not None or save_matrix_json is not None:
         save_affine(
             result.matrix,
             result.center,
@@ -79,6 +94,8 @@ def _process_pair_task(task, orient_only, center_and_orient, save_matrix):
             lower_output_path,
             orient_only=orient_only,
             center_and_orient=center_and_orient,
+            save_npy=save_matrix_npy,
+            save_json=save_matrix_json,
         )
         save_affine(
             result.matrix,
@@ -87,6 +104,8 @@ def _process_pair_task(task, orient_only, center_and_orient, save_matrix):
             upper_output_path,
             orient_only=orient_only,
             center_and_orient=center_and_orient,
+            save_npy=save_matrix_npy,
+            save_json=save_matrix_json,
         )
     elapsed = time.perf_counter() - start
     return patient_dir, lower_output_path, upper_output_path, result.rotation_index, elapsed
@@ -129,9 +148,41 @@ def parse_args():
     parser.add_argument("--render-faces", type=int, default=10000)
     parser.add_argument("--point-size", type=float, default=2)
     parser.add_argument(
-        "--save-matrix",
-        action="store_true",
-        help="Save the transformation matrix as a .npy file alongside each transformed scan.",
+        "--save-matrix-npy",
+        nargs="?",
+        const=True,
+        default=None,
+        metavar="PATH",
+        help=(
+            "Save the transformation matrix as a .npy file. Optionally pass an output path: "
+            "a file path, or a directory to write <scan>.npy into. "
+            "When no path is given, it is saved alongside each transformed scan."
+        ),
+    )
+    parser.add_argument(
+        "--save-matrix-json",
+        nargs="?",
+        const=True,
+        default=None,
+        metavar="PATH",
+        help=(
+            "Save the transformation matrix as a JSON file. Optionally pass an output path: "
+            "a file path, or a directory to write <scan>.json into. "
+            "When no path is given, it is saved alongside each transformed scan."
+        ),
+    )
+    parser.add_argument(
+        "--postprocessing",
+        type=Path,
+        default=None,
+        metavar="YAML",
+        help=(
+            "Optional YAML file with extra rotations to apply after alignment, in the "
+            "aligned reference frame. Supports a top-level 'transforms' list and/or "
+            "'lower'/'upper' sections; each transform is 'type: rotate' with 'axis' and "
+            "'angle_deg'. With --preserve-occlusion the 'lower' rotations are used for "
+            "both scans."
+        ),
     )
     parser.add_argument(
         "--workers",
@@ -175,6 +226,10 @@ def main():
     if not scans:
         raise RuntimeError(f"No STL scans found under {input_dir}")
 
+    postprocessing = (
+        ScanPostprocessing.load(args.postprocessing) if args.postprocessing else None
+    )
+
     available_cores = os.cpu_count() or 1
     requested_workers = args.workers if args.workers is not None else MAX_WORKERS
     workers = max(1, min(requested_workers, available_cores, MAX_WORKERS))
@@ -196,7 +251,9 @@ def main():
             _process_pair_task,
             orient_only=args.orient_only,
             center_and_orient=args.center_and_orient,
-            save_matrix=args.save_matrix,
+            save_matrix_npy=args.save_matrix_npy,
+            save_matrix_json=args.save_matrix_json,
+            postprocessing=postprocessing,
         )
         with context.Pool(processes=workers, initializer=_init_worker, initargs=init_args) as pool:
             for index, (patient_dir, lower_output_path, upper_output_path, rotation_index, elapsed) in enumerate(
@@ -215,7 +272,9 @@ def main():
             _process_scan_task,
             orient_only=args.orient_only,
             center_and_orient=args.center_and_orient,
-            save_matrix=args.save_matrix,
+            save_matrix_npy=args.save_matrix_npy,
+            save_matrix_json=args.save_matrix_json,
+            postprocessing=postprocessing,
         )
         with context.Pool(processes=workers, initializer=_init_worker, initargs=init_args) as pool:
             for index, (output_path, rotation_index, elapsed) in enumerate(pool.imap(worker_fn, tasks), start=1):
@@ -437,7 +496,25 @@ def set_equal_axes(axis, points):
     axis.set_ylabel("Y", color="green")
     axis.set_zlabel("Z", color="blue")
 
-def save_affine(matrix, center, scale, output_scan_path, orient_only=False, center_and_orient=False):
+def _resolve_matrix_path(dest, output_scan_path, suffix):
+    if dest is True:
+        return output_scan_path.with_suffix(suffix)
+    dest = Path(dest)
+    if dest.suffix:
+        return dest
+    return dest / (output_scan_path.stem + suffix)
+
+
+def save_affine(
+    matrix,
+    center,
+    scale,
+    output_scan_path,
+    orient_only=False,
+    center_and_orient=False,
+    save_npy=None,
+    save_json=None,
+):
     matrix = np.asarray(matrix, dtype=np.float32)
     center = None if center is None else np.asarray(center, dtype=np.float32)
 
@@ -452,7 +529,16 @@ def save_affine(matrix, center, scale, output_scan_path, orient_only=False, cent
         affine[:3, :3] = matrix.T / scale
         affine[:3, 3] = -(matrix.T @ (center / scale))
 
-    np.save(output_scan_path.with_suffix(".npy"), affine)
+    if save_npy is not None:
+        npy_path = _resolve_matrix_path(save_npy, output_scan_path, ".npy")
+        npy_path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(npy_path, affine)
+
+    if save_json is not None:
+        json_path = _resolve_matrix_path(save_json, output_scan_path, ".json")
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(json_path, "w") as handle:
+            json.dump(affine.tolist(), handle, indent=2)
 
 def draw_axes(axis, points):
     span = points.max(axis=0) - points.min(axis=0)

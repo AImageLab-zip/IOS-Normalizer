@@ -102,6 +102,38 @@ For paired lower/upper scans in one patient folder, add `--preserve-occlusion`. 
 python orient_scan.py /path/to/patient --checkpoint runs/rotation/best.pt --output-dir data/output --preserve-occlusion
 ```
 
+Save the resolved 4x4 transformation matrix next to each oriented scan with `--save-matrix-npy` and/or `--save-matrix-json`. Each flag optionally takes an output path; with no path the matrix is written alongside the transformed scan (`<scan>_oriented.npy` / `.json`). A path ending in a file extension is used as-is; a path without one is treated as a directory:
+
+```bash
+python orient_scan.py /path/to/scan.stl --checkpoint runs/rotation/best.pt --save-matrix-npy
+python orient_scan.py /path/to/scan.stl --checkpoint runs/rotation/best.pt --save-matrix-json out/matrices/
+```
+
+Apply optional extra rotations after alignment with `--postprocessing path/to/postprocessing.yaml`. The rotations act in the aligned reference frame and are folded into the transformation matrix as the last step, so a saved matrix already includes them. See `postprocessing/example_postprocessing.yaml`:
+
+```yaml
+transforms:          # used when no jaw-specific section matches
+  - type: rotate
+    axis: [0, 1, 0]
+    angle_deg: 180
+lower:
+  transforms:
+    - type: rotate
+      axis: [0, 1, 0]
+      angle_deg: 180
+upper:
+  transforms:
+    - type: rotate
+      axis: [1, 0, 0]
+      angle_deg: 90
+```
+
+Only `type: rotate` is supported; `axis` is any vector (normalised automatically) and `angle_deg` is in degrees. Transforms are applied top-to-bottom. Lower/mandibular scans use the `lower` section, upper/maxillary scans use the `upper` section, and anything else falls back to the top-level `transforms` list. With `--preserve-occlusion` the model runs on the lower scan only, so the `lower` section is applied to both scans:
+
+```bash
+python orient_scan.py /path/to/scan.stl --checkpoint runs/rotation/best.pt --postprocessing postprocessing/example_postprocessing.yaml
+```
+
 Orient a full input directory while preserving patient subfolders:
 
 ```bash

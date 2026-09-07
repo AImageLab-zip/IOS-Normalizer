@@ -6,3 +6,4 @@ numpy
 matplotlib
 wandb
 debugpy
+pyyaml

@@ -59,6 +59,7 @@ def normalize_scan(
     pca_output_path=None,
     orient_only=False,
     center_and_orient=False,
+    postprocess_matrix=None,
 ):
     scan_path = Path(scan_path)
     output_path = Path(output_path)
@@ -66,6 +67,12 @@ def normalize_scan(
 
     inference = _run_inference(scan_path, normalizer)
     mesh = inference["mesh"]
+
+    matrix = inference["matrix"]
+    if postprocess_matrix is not None:
+        matrix = matrix @ torch.as_tensor(
+            np.asarray(postprocess_matrix), dtype=matrix.dtype
+        )
 
     if pca_output_path is not None:
         pca_output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,7 +89,7 @@ def normalize_scan(
 
     oriented_vertices = _apply_transform(
         inference["points"],
-        inference["matrix"],
+        matrix,
         inference["center"],
         inference["scale"],
         orient_only,
@@ -96,7 +103,7 @@ def normalize_scan(
         output_path=output_path,
         rotation_index=inference["rotation_index"],
         logits=inference["logits"].tolist(),
-        matrix=inference["matrix"].tolist(),
+        matrix=matrix.tolist(),
         center=inference["center"].tolist(),
         scale=float(inference["scale"].item()),
         pca_output_path=pca_output_path,
@@ -111,6 +118,7 @@ def transform_scan(
     scale=None,
     orient_only=False,
     center_and_orient=False,
+    postprocess_matrix=None,
 ):
     scan_path = Path(scan_path)
     output_path = Path(output_path)
@@ -121,6 +129,10 @@ def transform_scan(
 
     points = torch.from_numpy(vertices)
     matrix = torch.as_tensor(matrix, dtype=points.dtype)
+    if postprocess_matrix is not None:
+        matrix = matrix @ torch.as_tensor(
+            np.asarray(postprocess_matrix), dtype=points.dtype
+        )
     center = torch.as_tensor(center, dtype=points.dtype) if center is not None else None
     scale = torch.as_tensor(scale, dtype=points.dtype) if scale is not None else None
     transformed_vertices = _apply_transform(
