@@ -23,11 +23,11 @@ MAX_WORKERS = 12
 _worker_normalizer = None
 
 
-def _init_worker(checkpoint, device, points, sampling):
+def _init_worker(checkpoint, device, points, sampling, deterministic):
     global _worker_normalizer
     torch.set_num_threads(1)
     _worker_normalizer = load_normalizer(
-        checkpoint, device=device, points=points, sampling=sampling
+        checkpoint, device=device, points=points, sampling=sampling, deterministic=deterministic
     )
 
 
@@ -122,6 +122,15 @@ def parse_args():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--sampling", choices=("fps", "random"), default="fps")
     parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        help=(
+            "Farthest point sampling over all the scan vertices from a fixed start index "
+            "(no random 64k candidate subset, no random FPS start), so reruns give the same matrices. "
+            "Samples the checkpoint's point count (16384 for the current model) unless --points is given."
+        ),
+    )
+    parser.add_argument(
         "--orient-only",
         action="store_true",
         help="Apply only the predicted orientation matrix to output scans; do not center or scale them to the unit sphere.",
@@ -197,6 +206,8 @@ def main():
     args = parse_args()
     if args.orient_only and args.center_and_orient:
         raise RuntimeError("Choose either --orient-only or --center-and-orient")
+    if args.deterministic and args.sampling != "fps":
+        raise RuntimeError("--deterministic uses farthest point sampling; it can't be combined with --sampling random")
     input_dir = args.input_dir.expanduser().resolve()
     output_dir = args.output_dir.expanduser().resolve()
 
@@ -235,8 +246,10 @@ def main():
     workers = max(1, min(requested_workers, available_cores, MAX_WORKERS))
 
     output_paths = []
-    init_args = (args.checkpoint, args.device, args.points, args.sampling)
+    init_args = (args.checkpoint, args.device, args.points, args.sampling, args.deterministic)
     context = get_context("spawn")
+    if args.deterministic:
+        print("sampling: deterministic FPS over all vertices (start index 0)", flush=True)
     processing_start = time.perf_counter()
 
     if args.preserve_occlusion:

@@ -157,3 +157,19 @@ def farthest_point_sample(points, count, max_candidates=64000):
         sampled = torch.cat([sampled, sampled[extra]], dim=0)
 
     return sampled
+
+
+def deterministic_farthest_point_sample(points, count, start_idx=0):
+    """Farthest point sampling over all the points, from a fixed start index.
+
+    Unlike farthest_point_sample there is no random candidate subset and no random FPS start,
+    so the same scan always gives the same points.
+    """
+    sample_count = min(count, points.shape[0])
+    points_np = np.ascontiguousarray(points.detach().cpu().numpy(), dtype=np.float32)
+    selected = fpsample.bucket_fps_kdline_sampling(points_np, sample_count, h=3, start_idx=start_idx)
+    selected = torch.as_tensor(selected, dtype=torch.long, device=points.device)
+    if sample_count < count:
+        # Fewer points than requested: repeat the selection in order instead of at random.
+        selected = selected[torch.arange(count, device=points.device) % sample_count]
+    return points[selected]

@@ -5,7 +5,13 @@ import numpy as np
 import torch
 import trimesh
 
-from .dataset import farthest_point_sample, normalize_points, pca_orient_points, random_point_sample
+from .dataset import (
+    deterministic_farthest_point_sample,
+    farthest_point_sample,
+    normalize_points,
+    pca_orient_points,
+    random_point_sample,
+)
 from .model import RotationNormalizer
 
 
@@ -15,6 +21,7 @@ class Normalizer:
     device: str
     points: int
     sampling: str
+    deterministic: bool = False
 
 
 @dataclass
@@ -35,7 +42,7 @@ class MatrixPrediction:
     logits: list[float]
 
 
-def load_normalizer(checkpoint_path, device=None, points=None, sampling="fps"):
+def load_normalizer(checkpoint_path, device=None, points=None, sampling="fps", deterministic=False):
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     checkpoint = torch.load(checkpoint_path, map_location=device)
     sample_count = points or checkpoint.get("points")
@@ -49,6 +56,7 @@ def load_normalizer(checkpoint_path, device=None, points=None, sampling="fps"):
         device=device,
         points=sample_count,
         sampling=sampling,
+        deterministic=deterministic,
     )
 
 
@@ -171,7 +179,9 @@ def _run_inference(scan_path, normalizer, input_rotation=None):
         points = points @ rotation
 
     normalized, center, scale = normalize_points(points)
-    if normalizer.sampling == "fps":
+    if normalizer.deterministic:
+        sampled = deterministic_farthest_point_sample(normalized, normalizer.points)
+    elif normalizer.sampling == "fps":
         sampled = farthest_point_sample(normalized, normalizer.points)
     else:
         sampled = random_point_sample(normalized, normalizer.points)
