@@ -134,10 +134,35 @@ Only `type: rotate` is supported; `axis` is any vector (normalised automatically
 python orient_scan.py /path/to/scan.stl --checkpoint runs/rotation/best.pt --postprocessing postprocessing/example_postprocessing.yaml
 ```
 
+Add `--deterministic` to make reruns reproducible: farthest point sampling then runs over all the scan vertices from a fixed start index, instead of a random 64k-vertex subset with a random start. It is slower on large scans and works with both `orient_scan.py` and `scripts/batch_orient_scans.py`:
+
+```bash
+python orient_scan.py /path/to/scan.stl --checkpoint runs/rotation/best.pt --deterministic
+```
+
+Add `--up-check` to fix scans that come out upside down. The model can pick the wrong occlusal (Z) sign, which shows up as a 180-degree rotation around Y. `--up-check` decides that sign from the mesh surface instead:
+
+- Open scans (cut at the gum line): the area-weighted sum of the face normals points towards the crowns.
+- Closed scans (scan with a base): the flat base faces away from the crowns.
+
+When the surface cue disagrees with the model, the best-scoring rotation with the right Z sign is used instead; the model still decides front/back. When the cue is too weak (a closed scan without a clear flat base), the model's choice is kept. Both cues assume consistently outward face normals, as scanners export them. It works with both scripts:
+
+```bash
+python orient_scan.py /path/to/scan.stl --checkpoint runs/rotation/best.pt --deterministic --up-check
+```
+
+The batch script prints the decision per scan, e.g. `up-check: FLIPPED class 3 (open, strength 0.3488)` when it overrides the model, and `up-check: no decision (base)` when the cue is too weak.
+
 Orient a full input directory while preserving patient subfolders:
 
 ```bash
 python scripts/batch_orient_scans.py --input-dir data/input --output-dir data/output --checkpoint runs/rotation/best.pt
+```
+
+Add `--export-pca` to also write the PCA-aligned scan (before the model's 180-degree correction) as `<scan>_pca.stl` next to each oriented scan. This shows whether a wrong orientation comes from the PCA axes or from the model:
+
+```bash
+python scripts/batch_orient_scans.py --input-dir data/input --output-dir data/output --checkpoint runs/rotation/best.pt --export-pca
 ```
 
 For patient folders that contain paired lower/upper scans, preserve occlusion by inferring the transform from the lower scan only and applying it to both scans. Lower scans are detected by filenames containing `lower` or `mandibular`; upper scans are detected by filenames containing `upper` or `maxillary`, case-insensitively:

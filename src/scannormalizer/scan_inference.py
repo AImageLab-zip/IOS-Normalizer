@@ -12,7 +12,8 @@ from .dataset import (
     pca_orient_points,
     random_point_sample,
 )
-from .model import RotationNormalizer
+from .model import ROTATION_CLASS_MATRICES, RotationNormalizer
+from .up_check import up_sign_in_frame
 
 
 @dataclass
@@ -22,6 +23,7 @@ class Normalizer:
     points: int
     sampling: str
     deterministic: bool = False
+    up_check: bool = False
 
 
 @dataclass
@@ -33,6 +35,7 @@ class NormalizationResult:
     center: list[float]
     scale: float
     pca_output_path: Path | None = None
+    up_check: dict | None = None
 
 
 @dataclass
@@ -42,7 +45,14 @@ class MatrixPrediction:
     logits: list[float]
 
 
-def load_normalizer(checkpoint_path, device=None, points=None, sampling="fps", deterministic=False):
+def load_normalizer(
+    checkpoint_path,
+    device=None,
+    points=None,
+    sampling="fps",
+    deterministic=False,
+    up_check=False,
+):
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     checkpoint = torch.load(checkpoint_path, map_location=device)
     sample_count = points or checkpoint.get("points")
@@ -57,6 +67,7 @@ def load_normalizer(checkpoint_path, device=None, points=None, sampling="fps", d
         points=sample_count,
         sampling=sampling,
         deterministic=deterministic,
+        up_check=up_check,
     )
 
 
@@ -115,6 +126,7 @@ def normalize_scan(
         center=inference["center"].tolist(),
         scale=float(inference["scale"].item()),
         pca_output_path=pca_output_path,
+        up_check=inference["up_check"],
     )
 
 
@@ -190,10 +202,14 @@ def _run_inference(scan_path, normalizer, input_rotation=None):
     pca_sampled = pca_sampled.unsqueeze(0).to(normalizer.device)
 
     with torch.no_grad():
-        output = normalizer.model(pca_sampled)
-        logits = output["logits"][0].cpu()
-        rotation_index = logits.argmax().item()
-        rotation = output["predicted_rotation"][0].cpu()
+        logits = normalizer.model(pca_sampled)["logits"][0].cpu()
+    rotation_index = int(logits.argmax())
+    up_check = None
+    if normalizer.up_check:
+        rotation_index, up_check = _apply_up_check(
+            points, mesh.faces, basis, logits, rotation_index
+        )
+    rotation = ROTATION_CLASS_MATRICES[rotation_index].to(points.dtype)
 
     normalized_vertices = (points - center) / scale
     pca_vertices = normalized_vertices @ basis
@@ -210,7 +226,29 @@ def _run_inference(scan_path, normalizer, input_rotation=None):
         "scale": scale,
         "rotation_index": rotation_index,
         "logits": logits,
+        "up_check": up_check,
     }
+
+
+def _apply_up_check(points, faces, basis, logits, rotation_index):
+    """Keep the best-scoring class whose Z sign matches the geometric up cue."""
+    cue = up_sign_in_frame(points.numpy(), faces, basis.numpy())
+    info = {
+        "source": cue.source,
+        "sign": cue.sign,
+        "strength": round(cue.strength, 4),
+        "network_index": rotation_index,
+        "overridden": False,
+    }
+    if cue.sign is None:
+        return rotation_index, info
+
+    z_signs = ROTATION_CLASS_MATRICES[:, 2, 2]
+    allowed = z_signs == cue.sign
+    masked = torch.where(allowed, logits, torch.full_like(logits, -torch.inf))
+    chosen = int(masked.argmax())
+    info["overridden"] = chosen != rotation_index
+    return chosen, info
 
 
 def _apply_transform(
