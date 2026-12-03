@@ -23,6 +23,23 @@ def parse_args():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--debug", action="store_true", help="Enable debug mode with debugpy.")
     parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        help=(
+            "Farthest point sampling over all the scan vertices from a fixed start index, "
+            "so reruns give the same matrix."
+        ),
+    )
+    parser.add_argument(
+        "--up-check",
+        action="store_true",
+        help=(
+            "Decide the occlusal (Z) sign from the mesh surface: the summed face normals "
+            "for open scans, the flat base for closed ones. When it disagrees with the "
+            "model, the best class with the right Z sign is used instead."
+        ),
+    )
+    parser.add_argument(
         "--orient-only",
         action="store_true",
         help="Apply only the predicted orientation matrix; do not center or scale the output to the unit sphere.",
@@ -98,7 +115,13 @@ def main():
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    normalizer = load_normalizer(args.checkpoint, args.device, points=args.points)
+    normalizer = load_normalizer(
+        args.checkpoint,
+        args.device,
+        points=args.points,
+        deterministic=args.deterministic,
+        up_check=args.up_check,
+    )
 
     postprocessing = (
         ScanPostprocessing.load(args.postprocessing) if args.postprocessing else None
@@ -158,6 +181,8 @@ def main():
 
         print(f"rotation logits: {result.logits}")
         print(f"selected rotation index: {result.rotation_index}")
+        if result.up_check is not None:
+            print(f"up-check: {result.up_check}")
         print(f"pca saved: {result.pca_output_path}")
         print(f"lower saved: {result.output_path}")
         print(f"upper saved: {upper_output_path}")
@@ -197,6 +222,8 @@ def main():
 
     print(f"rotation logits: {result.logits}")
     print(f"selected rotation index: {result.rotation_index}")
+    if result.up_check is not None:
+        print(f"up-check: {result.up_check}")
     print(f"pca saved: {result.pca_output_path}")
     print(f"saved: {result.output_path}")
 

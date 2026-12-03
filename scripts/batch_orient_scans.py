@@ -23,16 +23,46 @@ MAX_WORKERS = 12
 _worker_normalizer = None
 
 
-def _init_worker(checkpoint, device, points, sampling, deterministic):
+def _init_worker(checkpoint, device, points, sampling, deterministic, up_check):
     global _worker_normalizer
     torch.set_num_threads(1)
     _worker_normalizer = load_normalizer(
-        checkpoint, device=device, points=points, sampling=sampling, deterministic=deterministic
+        checkpoint,
+        device=device,
+        points=points,
+        sampling=sampling,
+        deterministic=deterministic,
+        up_check=up_check,
     )
 
 
+def _pca_path(output_path, export_pca):
+    if not export_pca:
+        return None
+    return output_path.with_name(f"{output_path.stem}_pca{output_path.suffix}")
+
+
+def _up_check_note(up_check):
+    if up_check is None:
+        return ""
+    if up_check["sign"] is None:
+        return f" | up-check: no decision ({up_check['source']})"
+    if up_check["overridden"]:
+        return (
+            f" | up-check: FLIPPED class {up_check['network_index']} "
+            f"({up_check['source']}, strength {up_check['strength']})"
+        )
+    return f" | up-check: agrees ({up_check['source']})"
+
+
 def _process_scan_task(
-    task, orient_only, center_and_orient, save_matrix_npy, save_matrix_json, postprocessing
+    task,
+    orient_only,
+    center_and_orient,
+    save_matrix_npy,
+    save_matrix_json,
+    postprocessing,
+    export_pca=False,
 ):
     scan_path, output_path = task
     start = time.perf_counter()
@@ -43,6 +73,7 @@ def _process_scan_task(
         scan_path,
         output_path,
         _worker_normalizer,
+        pca_output_path=_pca_path(output_path, export_pca),
         orient_only=orient_only,
         center_and_orient=center_and_orient,
         postprocess_matrix=postprocess_matrix,
@@ -59,11 +90,17 @@ def _process_scan_task(
             save_json=save_matrix_json,
         )
     elapsed = time.perf_counter() - start
-    return output_path, result.rotation_index, elapsed
+    return output_path, result.rotation_index, _up_check_note(result.up_check), elapsed
 
 
 def _process_pair_task(
-    task, orient_only, center_and_orient, save_matrix_npy, save_matrix_json, postprocessing
+    task,
+    orient_only,
+    center_and_orient,
+    save_matrix_npy,
+    save_matrix_json,
+    postprocessing,
+    export_pca=False,
 ):
     patient_dir, lower_path, upper_path, lower_output_path, upper_output_path = task
     start = time.perf_counter()
@@ -71,6 +108,7 @@ def _process_pair_task(
         lower_path,
         lower_output_path,
         _worker_normalizer,
+        pca_output_path=_pca_path(lower_output_path, export_pca),
         orient_only=orient_only,
         center_and_orient=center_and_orient,
         postprocess_matrix=(
@@ -108,7 +146,14 @@ def _process_pair_task(
             save_json=save_matrix_json,
         )
     elapsed = time.perf_counter() - start
-    return patient_dir, lower_output_path, upper_output_path, result.rotation_index, elapsed
+    return (
+        patient_dir,
+        lower_output_path,
+        upper_output_path,
+        result.rotation_index,
+        _up_check_note(result.up_check),
+        elapsed,
+    )
 
 
 def parse_args():
@@ -129,6 +174,20 @@ def parse_args():
             "(no random 64k candidate subset, no random FPS start), so reruns give the same matrices. "
             "Samples the checkpoint's point count (16384 for the current model) unless --points is given."
         ),
+    )
+    parser.add_argument(
+        "--up-check",
+        action="store_true",
+        help=(
+            "Decide the occlusal (Z) sign from the mesh surface: the summed face normals "
+            "for open scans, the flat base for closed ones. When it disagrees with the "
+            "model, the best class with the right Z sign is used instead."
+        ),
+    )
+    parser.add_argument(
+        "--export-pca",
+        action="store_true",
+        help="Also write the PCA-aligned scan as <scan>_pca.stl next to each oriented scan.",
     )
     parser.add_argument(
         "--orient-only",
@@ -246,10 +305,19 @@ def main():
     workers = max(1, min(requested_workers, available_cores, MAX_WORKERS))
 
     output_paths = []
-    init_args = (args.checkpoint, args.device, args.points, args.sampling, args.deterministic)
+    init_args = (
+        args.checkpoint,
+        args.device,
+        args.points,
+        args.sampling,
+        args.deterministic,
+        args.up_check,
+    )
     context = get_context("spawn")
     if args.deterministic:
         print("sampling: deterministic FPS over all vertices (start index 0)", flush=True)
+    if args.up_check:
+        print("up-check: occlusal sign from the mesh surface overrides the model", flush=True)
     processing_start = time.perf_counter()
 
     if args.preserve_occlusion:
@@ -267,15 +335,16 @@ def main():
             save_matrix_npy=args.save_matrix_npy,
             save_matrix_json=args.save_matrix_json,
             postprocessing=postprocessing,
+            export_pca=args.export_pca,
         )
         with context.Pool(processes=workers, initializer=_init_worker, initargs=init_args) as pool:
-            for index, (patient_dir, lower_output_path, upper_output_path, rotation_index, elapsed) in enumerate(
-                pool.imap(worker_fn, tasks), start=1
-            ):
+            for index, (
+                patient_dir, lower_output_path, upper_output_path, rotation_index, note, elapsed
+            ) in enumerate(pool.imap(worker_fn, tasks), start=1):
                 output_paths.extend([lower_output_path, upper_output_path])
                 print(
                     f"[{index}/{len(pairs)}] {patient_dir.relative_to(input_dir)} lower+upper "
-                    f"| rotation_class {rotation_index} | {elapsed:.2f}s",
+                    f"| rotation_class {rotation_index}{note} | {elapsed:.2f}s",
                     flush=True,
                 )
     else:
@@ -288,13 +357,16 @@ def main():
             save_matrix_npy=args.save_matrix_npy,
             save_matrix_json=args.save_matrix_json,
             postprocessing=postprocessing,
+            export_pca=args.export_pca,
         )
         with context.Pool(processes=workers, initializer=_init_worker, initargs=init_args) as pool:
-            for index, (output_path, rotation_index, elapsed) in enumerate(pool.imap(worker_fn, tasks), start=1):
+            for index, (output_path, rotation_index, note, elapsed) in enumerate(
+                pool.imap(worker_fn, tasks), start=1
+            ):
                 output_paths.append(output_path)
                 print(
                     f"[{index}/{len(scans)}] {output_path.relative_to(output_dir)} "
-                    f"| rotation_class {rotation_index} | {elapsed:.2f}s",
+                    f"| rotation_class {rotation_index}{note} | {elapsed:.2f}s",
                     flush=True,
                 )
 
